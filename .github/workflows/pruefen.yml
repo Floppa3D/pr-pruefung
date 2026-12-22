@@ -1,0 +1,252 @@
+# Gemeinsame PR-Prüfung für alle Repos.
+# Wird nicht direkt gestartet, sondern von jedem Repo aufgerufen (siehe README).
+#
+# Dieses Repo ist öffentlich: keine Schlüssel, keine Kundennamen hier hinein.
+
+name: PR-Prüfung (gemeinsam)
+
+on:
+  workflow_call:
+    inputs:
+      ordner:
+        description: Ordner, in dem die package.json liegt
+        type: string
+        default: '.'
+      node:
+        description: Node-Version
+        type: string
+        default: '22'
+      tests:
+        description: npm test ausführen, falls vorhanden
+        type: boolean
+        default: true
+      kundendaten-streng:
+        description: Feste Kundendaten machen den PR rot statt nur zu warnen
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  BASE: ${{ github.event.pull_request.base.sha }}
+  HEAD: ${{ github.event.pull_request.head.sha }}
+
+jobs:
+  geheimnisse:
+    name: Geheimnisse
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: gitleaks holen
+        env:
+          VERSION: 8.30.1
+          SUMME: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "${SUMME}  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+
+      # Geprüft werden alle Commits des PRs, nicht nur der Endstand: Ein Schlüssel,
+      # der im nächsten Commit wieder gelöscht wurde, steht trotzdem im Verlauf.
+      # Fehlalarme kommen mit ihrem Fingerabdruck in die .gitleaksignore des Repos.
+      - name: Commits nach Schlüsseln durchsuchen
+        run: |
+          cat > "$RUNNER_TEMP/regeln.toml" <<'ENDE'
+          [extend]
+          useDefault = true
+
+          [[rules]]
+          id = "supabase-geheimer-schluessel"
+          description = "Geheimer Supabase-Schluessel"
+          regex = '''sb_secret_[A-Za-z0-9_-]{20,}'''
+          keywords = ["sb_secret_"]
+          ENDE
+          if ! "$RUNNER_TEMP/gitleaks" git --config "$RUNNER_TEMP/regeln.toml" --log-opts="$BASE..$HEAD" --redact --verbose --no-banner .; then
+            echo "::error::Möglicher Schlüssel im PR. Ist er echt: sofort beim Anbieter tauschen, Löschen reicht nicht."
+            exit 1
+          fi
+
+  dateien:
+    name: Dateien und Kundendaten
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verbotene Dateien
+        shell: python
+        run: |
+          import os, re, subprocess, sys
+
+          BASE, HEAD = os.environ["BASE"], os.environ["HEAD"]
+          MAX_MB = 10
+          VERBOTEN = [
+              (r"(^|/)\.env(\.local|\.[^/]+\.local)?$", "Umgebungsdatei mit Zugangsdaten"),
+              (r"(^|/)\.dev\.vars(\.(?!example$|beispiel$)[^/]+)?$", "Umgebungsdatei mit Zugangsdaten"),
+              (r"\.(pem|key|p12|pfx)$|(^|/)id_(rsa|ed25519|ecdsa)$", "privater Schlüssel"),
+              (r"\.(sqlite3?|db|dump|bak)$", "Datenbank oder Sicherung"),
+              (r"(^|/)[^/]*(kunden|customer)[^/]*\.(csv|xlsx?|json)$", "mögliche Kundenliste"),
+          ]
+
+          def git(*args):
+              return subprocess.run(["git", *args], check=True, capture_output=True).stdout.decode("utf-8", "replace")
+
+          def sicher(text):
+              for a, b in (("%", "%25"), ("\r", "%0D"), ("\n", "%0A"), (":", "%3A"), (",", "%2C")):
+                  text = text.replace(a, b)
+              return text
+
+          fehler = 0
+          for pfad in filter(None, git("diff", "--name-only", "--diff-filter=ACMR", "-z", f"{BASE}...{HEAD}").split("\0")):
+              gruende = [grund for muster, grund in VERBOTEN if re.search(muster, pfad, re.I)]
+              art = git("ls-tree", HEAD, "--", f":(literal){pfad}").split()
+              if len(art) > 2 and art[1] == "blob":
+                  mb = int(git("cat-file", "-s", art[2])) / 1_000_000
+                  if mb > MAX_MB:
+                      gruende.append(f"{mb:.0f} MB groß, erlaubt sind {MAX_MB}")
+              for grund in gruende:
+                  fehler += 1
+                  print(f"::error file={sicher(pfad)}::Gehört nicht ins Repo ({grund})")
+
+          print(f"{fehler} verbotene Dateien gefunden.")
+          sys.exit(1 if fehler else 0)
+
+      # Meldet nur Datei und Zeile, nie den gefundenen Wert: Die Protokolle
+      # öffentlicher Repos kann jeder lesen.
+      - name: Feste Kundendaten
+        if: ${{ !cancelled() }}
+        shell: python
+        env:
+          STRENG: ${{ inputs.kundendaten-streng }}
+        run: |
+          import os, re, subprocess, sys
+
+          BASE, HEAD = os.environ["BASE"], os.environ["HEAD"]
+          STRENG = os.environ["STRENG"] == "true"
+          LISTE = ".github/kundendaten-erlaubt.txt"
+          AUSLASSEN = re.compile(r"(^|/)(package-lock\.json|[^/]+\.(svg|min\.js|min\.css|map))$|^" + re.escape(LISTE) + "$")
+
+          IBAN = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b")
+          MAIL = re.compile(r"[\w.+-]+@(?:[\w-]+\.)+[A-Za-z]{2,}")
+          TELEFON = re.compile(
+              r"(?<![\w.])(?<!\d )(?:(?:\+49|0049)[\s/()-]*\d[\d\s/()-]{6,}\d"
+              r"|\(?0[1-9]\d{1,4}\)?[\s/-]{1,3}\d[\d\s-]{3,}\d)(?!\w)"
+          )
+          MAIL_EGAL = re.compile(
+              r"@(?:[\w-]+\.)*(?:example\.(?:com|org|net|de)|beispiel\.de|users\.noreply\.github\.com)$"
+              r"|\.(?:test|invalid|example|png|jpe?g|webp|avif|gif|svg)$|^git@|^no-?reply@",
+              re.I,
+          )
+
+          def git(*args, pflicht=True):
+              r = subprocess.run(["git", "-c", "core.quotePath=false", *args], check=pflicht, capture_output=True)
+              return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else ""
+
+          def sicher(text):
+              for a, b in (("%", "%25"), ("\r", "%0D"), ("\n", "%0A"), (":", "%3A"), (",", "%2C")):
+                  text = text.replace(a, b)
+              return text
+
+          def iban_echt(wert):
+              w = wert.replace(" ", "")
+              if not 15 <= len(w) <= 34:
+                  return False
+              return int("".join(str(int(z, 36)) for z in w[4:] + w[:4])) % 97 == 1
+
+          def funde(zeile):
+              for m in IBAN.finditer(zeile):
+                  if iban_echt(m.group()):
+                      yield "IBAN", m.group()
+              for m in MAIL.finditer(zeile):
+                  if not MAIL_EGAL.search(m.group()):
+                      yield "Mailadresse", m.group()
+              for m in TELEFON.finditer(zeile):
+                  yield "Telefonnummer", m.group()
+
+          # Ausnahmen: "datei:pfad/zur/datei" oder ein erlaubter Wert, je Zeile einer.
+          dateien, werte = set(), []
+          for z in git("show", f"{HEAD}:{LISTE}", pflicht=False).splitlines():
+              z = z.strip()
+              if z.startswith("datei:"):
+                  dateien.add(z[6:].strip())
+              elif z and not z.startswith("#"):
+                  werte.append(z.lower())
+
+          treffer, pfad, nr, im_kopf = [], None, 0, True
+          diff = git("diff", "--unified=0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--diff-filter=ACMR", f"{BASE}...{HEAD}")
+          for zeile in diff.split("\n"):
+              if zeile.startswith("diff --git "):
+                  pfad, im_kopf = None, True
+              elif im_kopf and zeile.startswith("+++ b/"):
+                  pfad = zeile[6:].rstrip("\t")
+              elif zeile.startswith("@@ "):
+                  im_kopf = False
+                  nr = int(re.search(r"\+(\d+)", zeile).group(1))
+              elif not im_kopf and zeile.startswith("+"):
+                  if pfad and pfad not in dateien and not AUSLASSEN.search(pfad):
+                      for art, wert in funde(zeile[1:]):
+                          if not any(w in wert.lower() for w in werte):
+                              treffer.append((pfad, nr, art))
+                  nr += 1
+
+          stufe = "error" if STRENG else "warning"
+          for pfad, nr, art in treffer:
+              print(f"::{stufe} file={sicher(pfad)},line={nr}::{art} fest im Code. Gewollt? Dann in {LISTE} eintragen.")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(f"**Feste Kundendaten:** {len(treffer)} Fundstellen\n")
+          print(f"{len(treffer)} Fundstellen.")
+          sys.exit(1 if treffer and STRENG else 0)
+
+  bauen:
+    name: Build und Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ${{ inputs.ordner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Gibt es ein npm-Projekt?
+        id: npm
+        run: |
+          if [ -f package.json ]; then
+            echo "da=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "da=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Keine package.json gefunden, Build und Tests übersprungen."
+          fi
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.npm.outputs.da == 'true'
+        with:
+          node-version: ${{ inputs.node }}
+
+      - name: Pakete installieren
+        if: steps.npm.outputs.da == 'true'
+        run: npm ci
+
+      - name: Build
+        if: steps.npm.outputs.da == 'true'
+        run: npm run build --if-present
+
+      - name: Tests
+        if: steps.npm.outputs.da == 'true' && inputs.tests
+        run: npm test --if-present
+
+      - name: Unsichere Pakete
+        if: ${{ !cancelled() && steps.npm.outputs.da == 'true' }}
+        run: |
+          npm audit --audit-level=high --omit=dev || echo "::warning::npm audit meldet schwere Lücken oder konnte nicht prüfen. Details im Protokoll dieses Schritts."
